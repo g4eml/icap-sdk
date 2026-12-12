@@ -32,10 +32,13 @@
 //! same algorithm re-laid-out in [`bp`] (bit-identical results, NEON kernels, 94 KB instead of
 //! 160 KB of scratch).
 //!
-//! Two decode modes:
+//! Decode modes:
 //! - [`Mode::Blind`] — full QRA belief-propagation decode (any message).
 //! - [`Mode::Template`] — BP-free `check_codeword_llh` against a precomputed candidate codeword
-//!   list (a beacon's known message(s)).
+//!   list (a beacon's known message(s)).  Host builds only.
+//! - [`Mode::BlindThenRank`] — blind first; when no candidate decodes, a tone-rank match of the
+//!   candidates against known codewords ([`rank_stage`]), which survives drift and multipath that
+//!   break both the blind decode and the likelihood check (the radio build's mode).
 
 #![cfg_attr(not(feature = "std"), no_std)]
 #![cfg_attr(feature = "radio", feature(optimize_attribute))]
@@ -172,7 +175,10 @@ pub enum Mode<'a> {
     /// Full QRA belief-propagation decode (needs ~145 KB BP scratch).
     Blind,
     /// Template match against known candidate codewords (no BP scratch).
+    #[cfg(feature = "std")]
     Template(&'a [[i32; N_DATA]]),
+    /// Blind; if no candidate decodes, the tone-rank match of [`rank_stage`] against these codewords.
+    BlindThenRank(&'a [[i32; N_DATA]]),
 }
 
 /// A successful decode.
@@ -184,7 +190,8 @@ pub struct Decoded {
     pub snr_db: f32,
     /// BP iterations (blind) or 0 (template).
     pub iterations: u32,
-    /// Template log-likelihood (template) or 0 (blind).
+    /// Template log-likelihood ([`Mode::Template`], <= 0), 0 (blind), or for a tone-rank match
+    /// ([`Mode::BlindThenRank`]) the number of the 63 data symbols that matched (> 0).
     pub llh: f32,
 }
 
@@ -1013,10 +1020,11 @@ pub fn decode<S: SampleSource, T: SpectraStore, L: DebugLog>(
                         metric_to_prob(&mut intr[r..r + M], noise_var);
                     }
                     let res: Option<([i32; 13], u32, f32, [i32; 63])> = match &mode {
-                        Mode::Blind => match bpd.decode(intr, 50) {
+                        Mode::Blind | Mode::BlindThenRank(_) => match bpd.decode(intr, 50) {
                             Ok(r) => Some((r.msg, r.iterations, 0.0, r.codeword)),
                             Err(_) => None,
                         },
+                        #[cfg(feature = "std")]
                         Mode::Template(cands_cw) => {
                             // BP-free check_codeword_llh
                             let threshold = -260.0f32 + (cands_cw.len() as f32 / 3.0).ln();
@@ -1082,7 +1090,144 @@ pub fn decode<S: SampleSource, T: SpectraStore, L: DebugLog>(
             return Some(Decoded { text, freq_hz: c.freq_hz, dt_s, snr_db: snr, iterations, llh });
         }
     }
+    if let Mode::BlindThenRank(tpl) = mode {
+        if let Some(d) = rank_stage(src, &g, p, &cands, total, tpl, &mut arena, &ctx, log) {
+            return Some(d);
+        }
+    }
     log.line("Q65B ABORT where=decode reason=all_candidates_failed");
+    None
+}
+
+/// Tone-rank template match: data symbols (of 63) whose expected tone must be one of the two strongest
+/// of the 65 for a match.  A message that is not there matches ~2 (2/65 of 63) plus what it shares
+/// with the real one; a known beacon under drift and a Doppler-shifted second path still matches
+/// ~45-50 (GB3MHZ, Q65-30B, IC-9700, 2026-12-12: blind and likelihood both failed).
+pub const RANK_MIN: u32 = 32;
+/// Frequency search around the sync candidate, bins.
+const RANK_DB: i32 = 2;
+/// Linear drift searched over the frame: up to +-this many Hz (in whole bins, at most RANK_DR_MAX).
+const RANK_DRIFT_HZ: f32 = 20.0;
+const RANK_DR_MAX: i32 = 12;
+const RANK_NH: usize = (2 * RANK_DB as usize + 1) * (2 * RANK_DR_MAX as usize + 1);
+/// At most this many codewords are checked.
+pub const RANK_MAX_TPL: usize = 4;
+
+/// Check every sync candidate against the known codewords `tpl`, with a small search in frequency
+/// (+-[`RANK_DB`] bins) and in linear drift over the frame (up to +-[`RANK_DRIFT_HZ`]), on the data symbols only:
+/// for each, is the codeword's tone among the two strongest of the 65?  One forward PCM pass (63
+/// FFTs) per candidate checks all codewords.  The best match of each candidate and codeword is
+/// logged (`Q65B TEMPLATE`); the first with >= [`RANK_MIN`] is the decode.
+#[allow(clippy::too_many_arguments)]
+fn rank_stage<S: SampleSource, L: DebugLog>(
+    src: &S,
+    g: &Geom,
+    p: &Params,
+    cands: &[Cand],
+    total: usize,
+    tpl: &[[i32; N_DATA]],
+    arena: &mut [f32],
+    ctx: &DecodeContext,
+    log: &mut L,
+) -> Option<Decoded> {
+    let nt = tpl.len().min(RANK_MAX_TPL);
+    if nt == 0 {
+        return None;
+    }
+    let dr_max = ((RANK_DRIFT_HZ / g.df) as i32).clamp(1, RANK_DR_MAX);
+    let nbh = (2 * RANK_DB + 1) as usize;
+    let nh = nbh * (2 * dr_max + 1) as usize;
+    let dpos = data_pos();
+    for c in cands {
+        let lo = c.base_bin as i32 - RANK_DB - dr_max;
+        let hi = c.base_bin as i32 + RANK_DB + dr_max + 64 * g.bpt as i32;
+        if lo < 0 || hi as usize >= g.nsps / 2 || c.start_sample + N_SYMBOLS * g.nsps > total {
+            continue;
+        }
+        let mut cnt = [[0u8; RANK_NH]; RANK_MAX_TPL];
+        {
+            let (fmem, rest) = arena.split_at_mut(Front::mem_len(g.nsps));
+            let mut fe = Front::new_in(g.nsps, fmem)?;
+            let pw = &mut rest[..(hi - lo + 1) as usize];
+            for k in 0..N_DATA {
+                if log.aborted() {
+                    log.line("Q65B ABORT where=template reason=stop");
+                    return None;
+                }
+                fe.load(src, c.start_sample + dpos[k] as usize * g.nsps);
+                fe.fft.powers(lo as usize, pw);
+                let x = dpos[k] as i32 - 42; // symbol position from the frame centre
+                let mut h = 0usize;
+                for dr in -dr_max..=dr_max {
+                    let n = 2 * dr * x; // drift offset = round(dr * x / 84) bins
+                    let off = (n + if n < 0 { -84 } else { 84 }) / 168;
+                    for db in -RANK_DB..=RANK_DB {
+                        let b0 = (c.base_bin as i32 + db + off - lo) as usize;
+                        for t in 0..nt {
+                            let e = pw[b0 + ((tpl[t][k] & 63) as usize + 1) * g.bpt];
+                            let mut above = 0;
+                            for j in 0..65 {
+                                if pw[b0 + j * g.bpt] > e {
+                                    above += 1;
+                                    if above == 2 {
+                                        break;
+                                    }
+                                }
+                            }
+                            if above < 2 {
+                                cnt[t][h] += 1;
+                            }
+                        }
+                        h += 1;
+                    }
+                }
+            }
+        }
+        for t in 0..nt {
+            let (mut best, mut bh) = (0u8, 0usize);
+            for h in 0..nh {
+                if cnt[t][h] > best {
+                    best = cnt[t][h];
+                    bh = h;
+                }
+            }
+            let db = (bh % nbh) as i32 - RANK_DB;
+            let dr = (bh / nbh) as i32 - dr_max;
+            let bin = (c.base_bin as i32 + db) as usize;
+            {
+                let mut msg = String::new();
+                fmt_line(&mut msg, "Q65B TEMPLATE", &[
+                    ("bin", Num::U(bin as u64)),
+                    ("tpl", Num::U(t as u64)),
+                    ("match", Num::U(best as u64)),
+                    ("drift_hz", Num::F(dr as f32 * g.df)),
+                ]);
+                log.line(&msg);
+            }
+            if (best as u32) < RANK_MIN {
+                continue;
+            }
+            let cw = &tpl[t];
+            let mut info = [0i32; 13];
+            info.copy_from_slice(&cw[..13]);
+            let Some(text) = Q65Message.unpack(&unpack_symbols_to_bits77(&info), ctx) else { continue };
+            let (snr, _) = snr_pass(src, g, arena, c.start_sample, bin, cw)?;
+            let freq_hz = bin as f32 * g.df;
+            let dt_s = c.start_sample as f32 / p.sample_rate as f32
+                - p.nominal_start_sample as f32 / p.sample_rate as f32;
+            let mut msg = String::new();
+            fmt_line(&mut msg, "Q65B RESULT template=1", &[
+                ("match", Num::U(best as u64)),
+                ("freq", Num::F(freq_hz)),
+                ("dt_s", Num::F(dt_s)),
+                ("snr_db", Num::F(snr)),
+            ]);
+            msg.push_str(" text=");
+            msg.push_str(&text);
+            log.line(&msg);
+            return Some(Decoded { text, freq_hz, dt_s, snr_db: snr, iterations: 0, llh: best as f32 });
+        }
+    }
     None
 }
 

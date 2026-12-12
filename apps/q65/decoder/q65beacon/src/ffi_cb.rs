@@ -106,7 +106,7 @@ fn fill(out: &mut Q65bResult, d: &Decoded) {
     out.snr_db = d.snr_db;
     out.iterations = d.iterations;
     out.llh = d.llh;
-    out.ok = 1;
+    out.ok = if d.llh > 0.0 { 2 } else { 1 };
     let bytes = d.text.as_bytes();
     let n = bytes.len().min(31);
     for i in 0..n {
@@ -118,9 +118,11 @@ fn fill(out: &mut Q65bResult, d: &Decoded) {
 /// Decode one captured T/R period via SD-backed callbacks.
 ///
 /// `period_s`: T/R period, 15 / 30 / 60 s; `submode`: 0..=4 = A..E.
-/// `candidates`/`ncand`: must be NULL/0 - the radio build decodes blind (belief propagation) only.  The
-/// template mode ([`crate::Mode::Template`], host builds) is left out to keep the IC-9700 app window
-/// within its size; template codewords here return -1.
+/// `candidates`/`ncand`: `ncand` (0..=[`crate::RANK_MAX_TPL`]) known codewords of 63 symbols (0..63)
+/// each, flattened.  The decode is blind first; when no candidate decodes, the sync candidates are
+/// matched against these codewords by tone rank ([`crate::Mode::BlindThenRank`]): a match returns 0
+/// with `out.ok = 2` and `out.llh` = the matching data symbols (of 63).  NULL/0 = blind only.
+/// More codewords than that, or a symbol outside 0..63, returns -1.
 /// `sample_rate`: capture rate in Hz (0 -> 12000).
 ///
 /// Returns 0 = decoded, 1 = ran but no decode (also for an unsupported period / submode, logged as
@@ -145,7 +147,13 @@ pub unsafe extern "C" fn q65b_decode_cb(
     out.ok = 0;
     out.text[0] = 0;
     let Some(cb) = cb.as_ref() else { return -1 };
-    if !candidates.is_null() && ncand > 0 {
+    let n = if candidates.is_null() { 0 } else { ncand as usize };
+    if n > crate::RANK_MAX_TPL {
+        return -1;
+    }
+    // the caller's codewords in place (no copy: the radio's stack is 8 KiB)
+    let tpl: &[[i32; NDATA]] = if n == 0 { &[] } else { core::slice::from_raw_parts(candidates as *const [i32; NDATA], n) };
+    if tpl.iter().any(|cw| cw.iter().any(|v| !(0..64).contains(v))) {
         return -1;
     }
 
@@ -163,7 +171,7 @@ pub unsafe extern "C" fn q65b_decode_cb(
         ..Params::default()
     };
 
-    match crate::decode(&src, &mut store, &mut log, &params, Mode::Blind) {
+    match crate::decode(&src, &mut store, &mut log, &params, Mode::BlindThenRank(tpl)) {
         Some(d) => {
             fill(out, &d);
             0

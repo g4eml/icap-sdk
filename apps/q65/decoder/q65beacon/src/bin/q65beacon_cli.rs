@@ -4,7 +4,7 @@
 //! Usage:
 //!   q65beacon_cli <wav> [--period 15|30|60] [--sub A..E]
 //!                 [--nominal-s S] [--fmin HZ] [--fmax HZ]
-//!                 [--mode blind|template]
+//!                 [--mode blind|template|rank]
 //!                 [--call1 C --call2 C --grid G]   (template codewords)
 //!                 [--log PATH]
 //!
@@ -124,7 +124,7 @@ fn main() {
         }
     }
     if args.len() < 2 {
-        eprintln!("usage: q65beacon_cli <wav> [--period 15|30|60] [--sub A..E] [--nominal-s S] [--fmin HZ] [--fmax HZ] [--mode blind|template] [--call1 C --call2 C --grid G] [--log PATH]");
+        eprintln!("usage: q65beacon_cli <wav> [--period 15|30|60] [--sub A..E] [--nominal-s S] [--fmin HZ] [--fmax HZ] [--mode blind|template|rank] [--call1 C --call2 C --grid G] [--log PATH]");
         std::process::exit(2);
     }
     let wav = &args[1];
@@ -164,7 +164,23 @@ fn main() {
     drop(pcm);
 
     // Template candidates (generated here = precomputed/flashed on-radio).
-    let templates: Vec<[i32; 63]> = if mode_s == "template" {
+    // --msg "C1 C2 [REPORT]" (several separated by ','): exactly these messages as the codewords.
+    let msgs: Vec<[i32; 63]> = arg(&args, "--msg").map(|m| {
+        use q65beacon::mfsk_core as mc;
+        let mut codec = mc::fec::qra::Q65Codec::new(&mc::fec::qra15_65_64::QRA15_65_64_IRR_E23);
+        m.split(',').map(|one| {
+            let w: Vec<&str> = one.split_whitespace().collect();
+            let bits = mc::msg::wsjt77::pack77(w[0], w[1], w.get(2).copied().unwrap_or(""))
+                .unwrap_or_else(|| panic!("cannot pack {one}"));
+            let info = mc::msg::q65::pack77_to_symbols(&bits);
+            let mut cw = [0i32; 63];
+            codec.encode(&info, &mut cw);
+            cw
+        }).collect()
+    }).unwrap_or_default();
+    let templates: Vec<[i32; 63]> = if !msgs.is_empty() {
+        msgs
+    } else if mode_s == "template" || mode_s == "rank" {
         let c1 = arg(&args, "--call1").expect("--call1 required for template");
         let c2 = arg(&args, "--call2").expect("--call2 required for template");
         let grid = arg(&args, "--grid").unwrap_or_default();
@@ -198,7 +214,11 @@ fn main() {
     let mode = if templates.is_empty() {
         q65beacon::Mode::Blind
     } else {
-        q65beacon::Mode::Template(&templates)
+        if mode_s == "rank" {
+            q65beacon::Mode::BlindThenRank(&templates)
+        } else {
+            q65beacon::Mode::Template(&templates)
+        }
     };
 
     let t0 = Instant::now();

@@ -22,10 +22,12 @@
  * Mode: the period is Q65.CFG "period=15|30|60" (default 60); the submode is the radio's own setting of this mode
  * (loader virtual file "@MODECFG", DECODE screen > SET > SUBMODE, "mode=Q65 sub=D ...", re-read before every decode)
  * unless Q65.CFG has "sub=A..E".  8 kHz audio cannot carry Q65-15D/15E (or 30E above ~320 Hz): the window says so.
- * Q65.CFG (optional, key=value): period= sub= flo= fhi= (Hz, <= 1200 Hz span) cap= (s) beacon= call= loc=
- * txfreq=; a file starting with a number is the old "fmin fmax [capture_s]".
- * TX is unchanged and Q65-60 only (the radio keys Q65 in 60 s slots): the beacon sends Q65-60 in the SUBMODE
- * menu's submode; QSO mode (answers and CQ, always Q65-60D) is active only while the app decodes Q65-60D.
+ * Q65.CFG (optional, key=value): period= sub= flo= fhi= (Hz, <= 1200 Hz span) cap= (s) expect=<message>;
+ * a file starting with a number is the old "fmin fmax [capture_s]".
+ * Receive only: no beacon, no QSO transmissions (removed 2026-12; the window space went to template matching).
+ * Templates: when the blind decode fails, the decoder matches the sync candidates against up to two known
+ * messages by tone rank (q65b_decode_cb candidates): Q65.CFG "expect=CQ GB3MHZ JO02" and the last blind decode
+ * (kept in Q65LAST.TXT across restarts).  A template decode is marked "(T)" and is not spotted.
  *
  * Memory: segment 1 (.text/.data/.bss) in the 80 KiB app window, segment 2 (.rodata) at the base of
  * the 240 KiB app data region; the rest of the region is one PCM read chunk + the decoder heap (the decoder
@@ -35,11 +37,7 @@
  */
 #include "icap.h"
 #include "q65beacon_cb.h"
-/* integrated beacon (beacon=1 in Q65.CFG): the decoder app also transmits.  Same beacon machinery as the
- * digi apps (beacon.h) + the Q65 encoder; mutually exclusive with decode at run time (both linked in). */
-#include "beacon.h"
-#include "q65enc.h"
-#include "msg77.h"
+#include "q65enc.h"            /* period timing + q65_encode (message -> tones) for the templates; no TX */
 #include "spot.h"              /* v4: report a decode to the loader's @SPOT service (no per-app PSKReporter engine) */
 
 typedef uint32_t u32; typedef uint16_t u16; typedef uint8_t u8;
@@ -51,8 +49,7 @@ typedef int32_t s32; typedef int16_t s16;
 #define DEF_FMAX    1800.0f
 #define CHUNK       4096u         /* s16 per SD write / read (8 KiB)           */
 #define DRAIN_N     512u
-#define DBG_CAP     2048u         /* was 6144; trimmed (window .bss) so the integrated beacon encoder fits both
-                                   * windows without taking any decoder heap - the Rust decoder is untouched */
+#define DBG_CAP     2048u         /* was 6144; trimmed (window .bss) when the app also transmitted */
 #define FLUSH_MS    10000u        /* debug-log flush interval while a capture is open */
 #define DEC_CAP     2048u         /* was 4096; trimmed (window .bss), as DBG_CAP above */
 #define DEC_HEAP_MIN (160u * 1024u)
@@ -65,6 +62,7 @@ static const char *const F_CAP[2] = { "Q65CAPA.PCM", "Q65CAPB.PCM" };
 #define F_DBG  "Q65DBG.TXT"
 #define F_DEC  "Q65DEC.TXT"
 #define F_CFG  "Q65.CFG"
+#define F_LAST "Q65LAST.TXT"
 
 static int stop(void) { return icap_should_stop(); }
 
@@ -149,51 +147,59 @@ void q65b_panic_note(void)
 
 /* ---- audio ------------------------------------------------------------ */
 static u32 g_drained;
-/* ---- integrated beacon (Q65.CFG key=value: beacon=, call=, loc=, txfreq=) ---------------------------- */
-/* v6: the beacon is armed / disarmed at run time by the owner (MODE-tile long press -> loader @TX beacon=/owner=,
- * followed via bcn_want in beacon.h); beacon=1 here stays the dev override (the loader arms at app start). */
-static int  cfg_beacon = 0, cfg_txfreq = 0;
-static char cfg_call[16], cfg_loc[12];
+/* ---- Q65.CFG key=value helpers -------------------------------------------------------------------------- */
 static int b_kmatch(const char *s, const char *k) { int i = 0; while (k[i] && s[i] == k[i]) i++; return k[i] == 0 && s[i] == '='; }
 static int b_kint(const char *s) { int v = 0, nd = 0; while (*s && *s != '=') s++; if (*s) s++; for (; *s >= '0' && *s <= '9' && nd < 6; s++, nd++) v = v * 10 + (*s - '0'); return nd ? v : -1; }
 static void b_ktok(const char *s, char *out, int cap) { int k = 0; while (*s && *s != '=') s++; if (*s) s++; while (*s == ' ') s++;
     for (; *s > ' ' && k < cap - 1; s++) out[k++] = (*s >= 'a' && *s <= 'z') ? (char)(*s - 32) : *s; out[k] = 0; }
-static void read_cfg_beacon(void)
+/* the first line of a (virtual) file, at most cap-1 characters; returns its length (0 = none) */
+static int vf_line(const char *name, char *out, int cap)
 {
-    char b[160]; int fd = icap_open(F_CFG, ICAP_O_READ); if (fd < 0) return;
-    int n = icap_read(fd, b, (int)sizeof b - 1); icap_close(fd);
-    if (n <= 0) return;
-    b[n] = 0;
-    for (char *s = b; *s; s++) {
-        if (s != b && s[-1] != '\n' && s[-1] != '\r' && s[-1] != ' ' && s[-1] != '\t') continue;
-        if (b_kmatch(s, "beacon")) { int v = b_kint(s); if (v >= 0) cfg_beacon = v != 0; }
-        else if (b_kmatch(s, "call")) b_ktok(s, cfg_call, sizeof cfg_call);
-        else if (b_kmatch(s, "loc"))  b_ktok(s, cfg_loc, sizeof cfg_loc);
-        else if (b_kmatch(s, "txfreq")) { int v = b_kint(s); if (v >= 100 && v <= 3000) cfg_txfreq = v; }
-    }
+    out[0] = 0;
+    int fd = icap_open(name, ICAP_O_READ);
+    if (fd < 0) return 0;
+    int n = icap_read(fd, out, cap - 1);
+    icap_close(fd);
+    if (n <= 0) { out[0] = 0; return 0; }
+    int k = 0; while (k < n && out[k] != '\n' && out[k] != '\r') k++;
+    while (k && out[k - 1] == ' ') k--;
+    out[k] = 0;
+    return k;
 }
-/* v4 heap union: the beacon encoder lives in the app region (icap_heap), not a permanent static reservation.
- * Decode and beacon never run at once, so the encoder state sits in the PCM read chunk at the region start (idle
- * while not decoding) and the Q65 decoder heap behind it is never touched - the decoder keeps its FULL heap. */
-static q65_tx_t *g_tx;
-/* P3a: the SUBMODE the owner chose on the radio - "sub=<A..E>" of the loader's "@MODECFG" line, read for every
- * transmission (an older loader has no such file: the default, D).  Thumb, and nothing else of that line is used: the
- * 9700 build of this app has ~130 B of its window left. */
+/* the SUBMODE the owner chose on the radio - "sub=<A..E>" of the loader's "@MODECFG" line (an older loader has no
+ * such file: the default, D) */
 __attribute__((noinline, optimize("Os"), target("thumb"))) static int mc_sub(void)
 {
-    char b[24];
-    if (bcn_vfline("@MODECFG", b, (int)sizeof b))
+    char b[48];
+    if (vf_line("@MODECFG", b, (int)sizeof b))
         for (const char *s = b; s[1]; s++)
             if (s[0] == 'b' && s[1] == '=' && (unsigned)(s[2] - 'A') <= 4u) return s[2] - 'A';     /* su[b=]X */
     return Q65_SUBMODE_DEFAULT;
 }
-static int bcn_fill(void *c, int16_t *b, int n) { (void)c; return q65_tx_fill(g_tx, b, n); }
-static int bcn_prepare(const char *call, const char *loc, bcn_fill_t *f, void **c, const char **err)
+
+/* ---- templates: Q65.CFG expect=<message> and the last blind decode (Q65LAST.TXT) ------------------------ */
+#define MSG_CAP 32
+static char g_expect[MSG_CAP], g_last[MSG_CAP];
+/* the rest of the line after "key=", upper case, blanks squeezed and trimmed */
+static void b_kline(const char *s, char *out, int cap)
 {
-    char msg[28]; int e = msg77_beacon_text("DE", call, loc, msg);
-    if (!e) e = q65_tx_init(g_tx, msg, cfg_txfreq ? (double)cfg_txfreq : 1500.0, 60, mc_sub(), 0, 0);
-    if (e) { *err = e == TXE_CALL ? "call needs call= in CFG" : e == TXE_GRID ? "bad grid" : "encode error"; return -1; }
-    *f = bcn_fill; *c = 0; return 0;
+    int k = 0; while (*s && *s != '=') s++; if (*s) s++;
+    for (; *s && *s != '\r' && *s != '\n' && k < cap - 1; s++) {
+        char c = *s == '\t' ? ' ' : *s;
+        if (c == ' ' && (!k || out[k - 1] == ' ')) continue;
+        out[k++] = (c >= 'a' && c <= 'z') ? (char)(c - 32) : c;
+    }
+    while (k && out[k - 1] == ' ') k--;
+    out[k] = 0;
+}
+static int z_streq(const char *a, const char *b) { while (*a && *a == *b) { a++; b++; } return *a == *b; }
+/* message -> the decoder's 63-symbol codeword (data tones - 1, sync tones dropped); 0 = ok */
+static int msg_codeword(const char *msg, int32_t *cw)
+{
+    u8 t[Q65_NSYM]; int k = 0;
+    if (!msg[0] || q65_encode(msg, t)) return -1;
+    for (int i = 0; i < Q65_NSYM; i++) if (t[i]) { if (k == 63) return -1; cw[k++] = (int32_t)t[i] - 1; }
+    return k == 63 ? 0 : -1;
 }
 
 /* ---- decode mode: T/R period (Q65.CFG period=) and submode (radio SUBMODE menu, or Q65.CFG sub=) ---------
@@ -222,8 +228,8 @@ static char *mode_name(char *p) { p = fmt_s(p, "Q65-"); p = fmt_u(p, g_period); 
 
 /* ---- Q65.CFG ----------------------------------------------------------------------------------------------
  * key=value, one per line: period=15|30|60  sub=A..E  flo=<Hz> fhi=<Hz> (tone-0 search range)  cap=<s>
- * (capture length) + the beacon keys (beacon= call= loc= txfreq=).  Older files that start with a number are
- * read as before: "fmin fmax [capture_s]". */
+ * (capture length)  expect=<message> (a template, e.g. "CQ GB3MHZ JO02").  Older files that start with a number
+ * are read as before: "fmin fmax [capture_s]". */
 static float g_fmin = DEF_FMIN, g_fmax = DEF_FMAX;
 static void read_cfg(void)
 {
@@ -249,12 +255,12 @@ static void read_cfg(void)
             else if (b_kmatch(s, "flo") && x >= 0) { v[0] = (u32)x; if (vi < 2) vi = 2; }
             else if (b_kmatch(s, "fhi") && x >= 0) { v[1] = (u32)x; if (vi < 2) vi = 2; }
             else if (b_kmatch(s, "cap") && x >= 0) { v[2] = (u32)x; vi = 3; }
+            else if (b_kmatch(s, "expect")) b_kline(s, g_expect, MSG_CAP);
         }
     }
     /* the span is capped at the default 1200 Hz: the decoder heap is sized for it */
     if (vi >= 2 && v[1] > v[0] && v[1] <= 3000u && v[1] - v[0] <= 1200u) { g_fmin = (float)v[0]; g_fmax = (float)v[1]; }
     mode_init(vi >= 3 ? v[2] : 0);
-    if (n) read_cfg_beacon();
 }
 
 /* =====================================================================
@@ -564,10 +570,6 @@ static void free_dec_fds(void)
 /* cooperative abort: STOP, or the next capture is complete (its decode takes over).  Pumps audio and
  * yields (~every 20 ms) so the firmware stays responsive. */
 static u32 g_last_yield, g_abort_polls, g_last_poll, g_poll_gap;
-/* P4b: QSO mode (qso.h, included below).  Thumb: the 9700 window is nearly full, and none of it is hot. */
-#define QSO_FN static __attribute__((noinline, optimize("Os"), target("thumb")))
-QSO_FN int qso_poll(void);
-static int qso_gate(void);
 static int cb_should_abort(void *ctx)
 {
     (void)ctx;
@@ -576,7 +578,7 @@ static int cb_should_abort(void *ctx)
     pump(0);
     u32 now = icap_ticks();
     if (now - g_last_yield >= 20u) { g_last_yield = now; icap_yield(); }
-    return stop() || g_abort_next || g_io_err || qso_gate();   /* P4b: our QSO transmission is due */
+    return stop() || g_abort_next || g_io_err;
 }
 static u32 g_dec_t0;                                    /* decode start: decoder log lines carry "+<ms> " since then */
 static void cb_log(void *ctx, const char *s, size_t len)
@@ -602,7 +604,8 @@ static void minute_line(char *p, u32 hh, u32 mm, u32 ss, const q65b_result_t *r)
     q = pad_to(a, q, 5);
     a = q; q = fmt_u(q, (u32)iround(r->freq_hz)); q = pad_to(a, q, 5);
     *q++ = ' '; *q++ = ':'; *q++ = ' '; *q++ = ' ';
-    fmt_s(q, r->text);
+    q = fmt_s(q, r->text);
+    if (r->ok == 2) fmt_s(q, " (T)");                  /* a template match, not a blind decode */
 }
 static u32 g_ndec, g_dec_heap;                         /* g_dec_heap: in every DECPOLL line (the BOOT line rolls out) */
 static void show_title(void)                            /* app window line 0: "Q65-30C monitor (IC-705)" */
@@ -633,15 +636,18 @@ static void decode_one(void)
     cb.spec_nrows = cb_spec_nrows; cb.spec_ncols = cb_spec_ncols;
     cb.log_line = cb_log; cb.should_abort = cb_should_abort;
     q65b_result_t r; r.ok = 0; r.text[0] = 0;
+    static int32_t tpl[2 * 63]; u32 ntpl = 0;          /* expect= first, then the last blind decode if different */
+    if (!msg_codeword(g_expect, tpl)) ntpl++;
+    if (!z_streq(g_last, g_expect) && !msg_codeword(g_last, tpl + 63 * ntpl)) ntpl++;
     u32 td = icap_ticks(); g_dec_t0 = td;
     /* Flush denormals to zero for the decode (FPSCR.FZ), as NEON always does.  With FZ off a strong signal that does
      * not decode (wrong submode, or none in the period) fills the scalar FP of the decoder with denormals; on the
      * radio that made a no-decode take > 30 s (Q65-30B, IC-9700).  Results are unchanged; the old FPSCR comes back
-     * afterwards (the beacon encoders want exact IEEE arithmetic). */
+     * afterwards. */
 #ifdef __arm__
     u32 fpscr; __asm__ volatile("vmrs %0, fpscr" : "=r"(fpscr)); __asm__ volatile("vmsr fpscr, %0" : : "r"(fpscr | (1u << 24)));
 #endif
-    int rc = q65b_decode_cb(&cb, g_period, (u32)g_sub, 0, FS, g_fmin, g_fmax, 0, 0, &r);
+    int rc = q65b_decode_cb(&cb, g_period, (u32)g_sub, 0, FS, g_fmin, g_fmax, ntpl ? tpl : 0, ntpl, &r);
 #ifdef __arm__
     __asm__ volatile("vmsr fpscr, %0" : : "r"(fpscr));
 #endif
@@ -654,7 +660,14 @@ static void decode_one(void)
         g_ndec++;
         minute_line(g_ln2, hh, mm, ss, &r);
         icap_decode_out(g_ln2);
-        spot_emit("Q65", r.text, r.freq_hz, iround(r.snr_db));   /* report to the loader @SPOT service (loader adds dial+UTC+gate) */
+        if (r.ok == 1) {
+            spot_emit("Q65", r.text, r.freq_hz, iround(r.snr_db));   /* report to the loader @SPOT service (loader adds dial+UTC+gate) */
+            if (!z_streq(r.text, g_last)) {             /* remember it as the next template */
+                u32 k = z_strlen(r.text); if (k > MSG_CAP - 1) k = MSG_CAP - 1;
+                z_move(g_last, r.text, k); g_last[k] = 0;
+                file_put(F_LAST, g_last, k);
+            }
+        }
         char *p = g_line;
         if (y) { p = fmt_u(p, y); *p++ = '-'; p = fmt_u0(p, mo, 2); *p++ = '-'; p = fmt_u0(p, dd, 2); *p++ = ' '; }   /* the capture's date */
         fmt_s(p, g_ln2);
@@ -676,55 +689,6 @@ static void decode_one(void)
     { char *p = fmt_s(g_line, "periods "); p = fmt_u(p, g_minutes); p = fmt_s(p, "  decodes "); fmt_u(p, g_ndec); icap_set_line(3, g_line); }
 }
 
-/* drop the capture / decode state: before a beacon session (the minute being captured is lost while the radio
- * transmits) and after it.  Only called between decodes (g_dec_file == -1).  The PCM read chunk, which held the
- * encoder state, is re-validated by the next decode's reopen (free_dec_fds); the pre-roll restarts on the ring
- * overrun the TX time leaves behind. */
-_Static_assert(sizeof(q65_tx_t) <= PCM_CAP * 2u, "beacon encoder state must fit the PCM read chunk");
-static void cap_idle(void)
-{
-    free_dec_fds();
-    if (g_cap_on) cap_finish(0);                         /* closes the capture, not queued for decoding */
-    g_ready = -1; g_defer = 0; g_wait_t = 0; g_prev_sec = -1;
-}
-
-/* ---- QSO mode (P4b): the operator taps a decoded line, then the "TX?" prompt (qso.h).  The encoder state and the
- * write buffer use the idle PCM read chunk, exactly as the beacon does; a decode never runs while we send. */
-#define QSO_SEC   60
-#define QSO_FINAL "RR73"
-#define QSO_CALL  cfg_call
-#define QSO_LOC   cfg_loc
-#define QSO_TXF   cfg_txfreq
-static u32 g_hb;                                        /* base of the app data region */
-static void qso_capdrop(void)                           /* after the transmission (P5: no SD work in front of it): as
-                                                         * cap_idle, but a capture waiting for its decode is kept */
-{
-    free_dec_fds();
-    if (g_cap_on) cap_finish(0);
-    g_defer = 0; g_wait_t = 0; g_prev_sec = -1;
-}
-/* P5: QSO answers and CQ are always Q65-60D - the decoder of this app is 60D only, so the other station must be on D
- * and so must we (the menu SUBMODE stays the beacon's).  One note per run when the menu says something else. */
-static int qso_enc(const char *msg, int tone)
-{
-    static u8 told;
-    g_tx = (q65_tx_t *)(uintptr_t)g_hb;
-    if (!told && mc_sub() != 3) { told = 1; icap_decode_out("QSO: sent as Q65-60D"); }
-    return q65_tx_init(g_tx, msg, (double)tone, 60, 3, 0, 0);
-}
-static int qso_stream(void) { return bcn_stream(bcn_fill, 0, (int16_t *)(uintptr_t)(g_hb + 1024u), 160); }
-static char *qso_modetag(char *d) { return bcn_cpy(d, "<MODE:4>MFSK <SUBMODE:3>Q65 "); }
-#include "qso.h"
-/* QSO mode only while the app decodes Q65-60D: its answers and CQ go out as Q65-60D (the radio's Q65 TX slot is 60 s).
- * In any other decode mode the loader's QSO file is not read (a tap on a decode row does nothing, CQ is not called);
- * a QSO in progress is dropped and the tap counter resynchronised when it comes back. */
-static int qso_gate(void)
-{
-    if (g_period == 60u && g_sub == 3) return qso_poll();
-    if (Q.init || Q.have || Q.due) { qso_cancel(); Q.have = 0; Q.init = 0; }
-    return 0;
-}
-
 int app_main(const struct icap_svc *svc)
 {
     icap_use(svc);
@@ -741,7 +705,6 @@ int app_main(const struct icap_svc *svc)
 
     /* region: [PCM read chunk (s16)][decoder heap] */
     u32 hb = (u32)(uintptr_t)icap_heap(), hs = icap_heap_size();
-    g_hb = hb;
     g_pcm.cap = PCM_CAP;
     u32 cache_b = (g_pcm.cap * 2u + 7u) & ~7u;
     g_pcm.cache = (s16 *)(uintptr_t)hb;
@@ -755,40 +718,25 @@ int app_main(const struct icap_svc *svc)
 
     char mode[8]; if (icap_mode(mode, sizeof mode) <= 0) fmt_s(mode, "-");
     read_cfg();
-    logkv("Q65B BOOT fw705 v6-bcnswitch", "heap", (s32)hs, "cache", (s32)cache_b, "dec_heap", (s32)dec_heap);
+    vf_line(F_LAST, g_last, MSG_CAP);
+    logkv(icap_is_ic9700() ? "Q65B BOOT IC-9700 rx-template" : "Q65B BOOT IC-705 rx-template", "heap", (s32)hs, "cache", (s32)cache_b, "dec_heap", (s32)dec_heap);
     sub_update();
     logkv("Q65B CFG", "fmin", (s32)g_fmin, "fmax", (s32)g_fmax, "cap_s", (s32)g_cap_s);
     logkv("Q65B CFG", "period", (s32)g_period, "sub", g_sub, "cfg_sub", cfg_sub);
     logkv("Q65B AUDIO", "rate", rate, "clock", g_have_clock, "abi", (s32)svc->abi_version);
     { char *p = fmt_s(g_line, "Q65B MODE "); fmt_s(p, mode); dbg(g_line); }
     if (rate != (int)FS) dbg("Q65B WARN audio rate not 8000");
+    { char *p = fmt_s(g_line, "Q65B TPL expect="); p = fmt_s(p, g_expect); p = fmt_s(p, " last="); fmt_s(p, g_last); dbg(g_line); }
 
-    for (;;) {
-        if (bcn_want_poll(cfg_beacon, 0)) {             /* armed: integrated beacon, until the owner disarms */
-            /* v7: the s16 write buffer also lives in the idle PCM chunk (8 KiB), after the encoder - frees 320 B of
-             * .bss for the DECODE-screen TX line (the 9700 window had no room) */
-            _Static_assert(sizeof(q65_tx_t) <= 1024u && 1024u + 160u * 2u <= PCM_CAP * 2u, "Q65 beacon heap union");
-            int16_t *txbuf = (int16_t *)(uintptr_t)(hb + 1024u);
-            cap_idle(); dbg("Q65B BCN on");
-            g_tx = (q65_tx_t *)(uintptr_t)hb;            /* heap union: encoder in the (idle) PCM read chunk */
-            bcn_follow = cfg_beacon;
-            bcn_run("Q65", bcn_prepare, cfg_call, cfg_loc, txbuf, 160);
-            if (stop()) break;
-            cap_idle(); dbg("Q65B BCN off");
-        }
-        icap_clear(); show_title();
-        if (!g_have_clock) icap_set_line(4, "no radio clock: free-running");
-        if (dec_heap < DEC_HEAP_MIN) icap_set_line(4, "decoder heap too small");
-        icap_audio_read(g_capbuf, 1);                   /* first read starts the loader's capture (not capturing:
+    icap_clear(); show_title();
+    if (!g_have_clock) icap_set_line(4, "no radio clock: free-running");
+    if (dec_heap < DEC_HEAP_MIN) icap_set_line(4, "decoder heap too small");
+    icap_audio_read(g_capbuf, 1);                       /* first read starts the loader's capture (not capturing:
                                                          * g_capbuf is the pre-roll ring) */
-        while (!stop()) {
-            if (bcn_want_poll(cfg_beacon, 1000)) break; /* the owner armed the beacon (checked between decodes) */
-            pump(1);
-            if (qso_gate()) { qso_run(); continue; }    /* P4b: the granted QSO / CQ transmission, once */
-            if (g_ready >= 0) { decode_one(); continue; }
-            icap_sleep_ms(20);
-        }
-        if (stop()) break;
+    while (!stop()) {
+        pump(1);
+        if (g_ready >= 0) { decode_one(); continue; }
+        icap_sleep_ms(20);
     }
     free_dec_fds();
     if (g_cap_on) cap_finish(0);

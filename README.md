@@ -223,7 +223,8 @@ fails and `@TX` reports `owner=1`.
 
 In a decoder mode the owner can work a QSO from the DECODE screen. **An app never sends a QSO
 message on its own:** every transmission needs a tap by the owner, and the firmware - not the
-app - decides whether a tap counts. The reference apps (FT8, JT4, Q65) do this through
+app - decides whether a tap counts. The reference apps (FT8, JT4; Q65 up to release 20261119v14 - the Q65
+app in this tree is receive only) do this through
 [`apps/digi-common/qso.h`](apps/digi-common/qso.h): a tap on a decoded line makes the app print the
 next message of the standard sequence as a prompt (`TX? SP6ABC SQ6EMM JO81`); a tap on that `TX?`
 line sends it once, in the period opposite to the tapped station's. CQ calling is armed on the
@@ -393,7 +394,8 @@ Apps are pluggable **decoders** and **beacon transmitters** inside the radio's n
 - **Decoder picker** *(implemented)*: the RTTY button cycles through the registered decoder modes.
 - **TX beacons** *(implemented, confirmed on both radios)*: armed by the owner with a long press,
   red frame on the emission button, period-aligned, station identity from `@MYCALL` / `@MYLOC`.
-  FT8, Q65, JT4, PI4 and WSPR-2 transmit from inside their decoder apps.
+  FT8, JT4, PI4 and WSPR-2 transmit from inside their decoder apps (Q65 did up to release 20261119v14; the
+  Q65 app in this tree is receive only).
 - **Per-mode settings** *(implemented)*: DECODE › SET (SUBMODE, PSKREPORT) → `@MODECFG`.
 - **QSO mode** *(implemented in release 20261119v13 for FT8, Q65 and JT4; verified on hardware in
   20261119v14)*: tap a decode, confirm the `TX?` prompt, one transmission per tap; CQ; ADIF log

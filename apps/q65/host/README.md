@@ -37,6 +37,11 @@ status lines. The app's own files (`Q65DBG.TXT`, `Q65DEC.TXT`, the captures) are
 
 Environment variables:
 - `TRACE=1` prints the debug log as it is written.
+- `PCM=<file>` replaces the audio from the first period start after the start time with a real capture
+  (raw s16, 8 kHz, e.g. a `Q65CAPA.PCM` from the radio), so a capture that failed on the air can be run
+  through the whole app: `PCM=Q65CAPA.PCM build/harness run 62 30 1 -40 B "period=30
+expect=CQ GB3MHZ JO02
+"`
 - `HEAP=<bytes>` sets the data region the app gets. The default is the IC-705's: 240 KiB minus segment 2.
   Lower it to find a mode's memory need. When the heap runs out, the decoder panics; on the radio the app
   is then reaped. In the harness it hangs (the panic handler loops), so wrap runs in `timeout`.

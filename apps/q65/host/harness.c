@@ -160,6 +160,15 @@ int main(int argc, char **argv)
         g_audio[i] = (int16_t)(v > 32767 ? 32767 : v < -32768 ? -32768 : lrint(v));
     }
 
+    /* PCM=<file>: a real capture (raw s16, 8 kHz) replaces the audio from the first period start after t0 on */
+    if (getenv("PCM")) {
+        FILE *f = fopen(getenv("PCM"), "rb"); if (!f) { perror("PCM"); return 1; }
+        long pos = lround((ceil(g_t0 / txp) * txp - g_t0) * 8000.0); int16_t v;
+        while (pos < (long)g_audio_n && fread(&v, 2, 1, f) == 1) g_audio[pos++] = v;
+        fclose(f);
+        printf("   PCM %s at period start %+.3f s\n", getenv("PCM"), ceil(g_t0 / txp) * txp - g_t0);
+    }
+
     /* the app data region below 4 GB (the app keeps region addresses in 32-bit integers) */
     uint32_t hsize = getenv("HEAP") ? (uint32_t)atoi(getenv("HEAP")) : 240u * 1024u - 21712u;   /* IC-705: region - segment 2 */
     void *heap = mmap(0, hsize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);

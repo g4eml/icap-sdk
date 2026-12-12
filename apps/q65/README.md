@@ -1,9 +1,9 @@
-# Q65.APP - Q65 decoder mode (15 / 30 / 60 s) and beacon
+# Q65.APP - Q65 decoder mode (15 / 30 / 60 s), receive only
 
 Q65 decoder for the radio's DECODE screen, T/R period 15, 30 or 60 s, submodes A..E: every period
 is captured to the SD card and decoded while the next one is captured; WSJT-X style lines
 (`HHMM SNR  DT FREQ :  MESSAGE`, `HHMMSS` for 15 and 30 s), SNR in the WSJT-X 2500 Hz convention.
-Decodes are reported through `@SPOT`.
+Blind decodes are reported through `@SPOT`. The app does not transmit.
 
 **Choosing the mode.** The submode is the one the owner sets on the radio (DECODE › SET ›
 SUBMODE, read from `@MODECFG` before every decode); the period is set in `Q65.CFG`:
@@ -24,21 +24,33 @@ window says so when one is selected. Everything else decodes: 15A-C, 30A-D, 60A-
 | `sub` | submode `A`..`E` for decoding, instead of the radio's SUBMODE setting | the radio's |
 | `flo`, `fhi` | tone-0 search range, Hz (span at most 1200 Hz) | 600, 1800 |
 | `cap` | capture length, s (15 s: 14; 30 s: 26..29; 60 s: 52..57) | 14 / 28 / 55 |
-| `beacon`, `call`, `loc`, `txfreq` | beacon settings (see the top of [`q65_705.c`](q65_705.c)) | |
+| `expect` | a message to look for when the blind decode fails, e.g. `expect=CQ GB3MHZ JO02` (see below) | none |
 
 An older file that starts with a number is still read as `fmin fmax [capture_s]`.
 
-**Transmitting stays Q65-60.** With the beacon armed by the owner, the app transmits a Q65-60
-beacon message built from `@MYCALL` / `@MYLOC`, in the submode set on the radio (SUBMODE). The
-radio keys Q65 in 60 s slots, so there is no 15 / 30 s transmission.
+**Template matching (known messages).** A strong signal can still fail the blind decode when the
+path distorts it: a microwave beacon that drifts several Hz during the frame and arrives a second
+time, Doppler-shifted, by aircraft scatter, puts strong energy on the wrong tones. When no sync
+candidate decodes blind, the decoder checks the candidates against up to two known messages:
 
-**QSO mode** (new in 20261119v13): tap a decoded line and the app prints the next message of the
-standard sequence as `TX? ...`; tap that line and it is sent once, in the minute opposite to the
-other station's. With CQ armed on the radio the app calls `CQ <call> <grid4>` in every second
-minute. A completed QSO is appended to `ICAPQSO.ADI`. QSO answers and CQ always go out as
-**Q65-60D**, so QSO mode is active only while the app decodes Q65-60D (period 60, submode D); in any
-other mode taps on decode lines and CQ are ignored. Every transmission needs a tap by the owner; see
-"QSO mode" in [`../../README.md`](../../README.md) and [`../digi-common/qso.h`](../digi-common/qso.h).
+- `expect=` from `Q65.CFG`, and
+- the last blind decode, kept in `Q65LAST.TXT` (so it survives a restart).
+
+For each of the 63 data symbols it asks whether the known message's tone is one of the two
+strongest of the 65, searching ±2 bins in frequency and up to ±20 Hz of linear drift over the frame.
+At least 32 of 63 is a match. Measured on GB3MHZ (Q65-30B, IC-9700): the real message under drift
+and a second path matched 57-59 while the blind decode failed; messages that differ in one character
+matched at most 22, and captures with no Q65 in them at most 9. A match is shown with `(T)` after the
+message, logged as `Q65B RESULT template=1 match=<n>`, and not spotted; every check logs its best
+score as `Q65B TEMPLATE ... match=<n> drift_hz=<Hz>`.
+
+A template match only says that the expected message is there: it cannot read a different one. It
+helps distorted signals, not weak ones - in plain noise below the blind decoder's limit the tone
+ranks are too noisy to reach 32.
+
+**No transmitting.** The beacon and QSO mode were removed from this app (their code made room for
+template matching in the IC-9700's app window); the radio's beacon and QSO controls do nothing in
+Q65.
 
 ## Sources and origin
 
@@ -48,7 +60,7 @@ other mode taps on decode lines and CQ are ignored. Every transmission needs a t
 | `q65enc.c/.h` | Q65 encoder after WSJT-X `lib/qra/q65/` (`genq65.f90`, `q65.c`, `qracodes.c`, code tables `qra15_65_64_irr_e23.c`) | GPL-3.0-or-later |
 | `decoder/q65beacon/` | the decoder (Rust, `no_std`): streaming low-memory port of the WSJT-X Q65 decode path for the 15, 30 and 60 s periods, submodes A..E (at 8 kHz all but 15D/15E) - one-window FFT front end, Costas sync, fast-fading metric, QRA belief propagation, WSJT-X SNR | GPL-3.0-or-later |
 | `decoder/mfsk-core-0.10.1-icap.patch` | changes to the **mfsk-core** crate 0.10.1 by its authors, <https://github.com/jl1nie/mfsk-core>, a Rust port of the WSJT-X modes: `no_std` build of the Q65 parts and a per-row fast-fading metric. The decoder uses its QRA(15,65) code tables, fast-fading tables, CRC and Q65 message unpacking. `decoder/build_decoder.sh` downloads the unmodified crate from crates.io (checksum-pinned) and applies the patch | GPL-3.0-or-later |
-| [`../digi-common/`](../digi-common/) | beacon driver, QSO mode, spotting glue, synthesizer, `msg77.c` | GPL-3.0-or-later |
+| [`../digi-common/`](../digi-common/) | spotting glue, `msg77.c` (message packing for the templates) | GPL-3.0-or-later |
 | `q65_split705.ld`, `q65_split9700.ld`, `mkapp_split.py`, `build.sh` | link scripts, packer and build script (below) | GPL-3.0-or-later / MIT (packer) |
 | [`host/`](host/) | PC test tools: a simulated radio that runs the app and the decoder, and a test-signal generator (not part of `Q65.APP`) | GPL-3.0-or-later |
 

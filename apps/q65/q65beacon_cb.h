@@ -14,8 +14,8 @@ typedef struct {
     float    dt_s;         /* frame-start offset vs nominal, seconds     */
     float    snr_db;       /* WSJT-X 2500 Hz-reference SNR               */
     uint32_t iterations;   /* QRA BP iterations (blind)                  */
-    float    llh;          /* template log-likelihood (template)        */
-    int32_t  ok;           /* 1 = decoded                               */
+    float    llh;          /* template match: data symbols matched (/63) */
+    int32_t  ok;           /* 1 = decoded (blind), 2 = template match    */
     char     text[32];     /* NUL-terminated message                    */
 } q65b_result_t;
 
@@ -38,7 +38,10 @@ void q65b_heap_init(void *base, size_t size);
 
 /* Decode one captured T/R period.  period_s: 15, 30 or 60; submode: 0..4 = A..E
  * (at 8 kHz all but 15D/15E; an unsupported pair returns 1, logged "Q65B ABORT where=params").
- * candidates/ncand: must be NULL/0 (blind BP; this radio build has no template mode, else -1).
+ * candidates/ncand: 0..4 known codewords of 63 symbols (0..63) each, flattened (NULL/0 = none).  The decode is
+ *   blind first; if no sync candidate decodes, the candidates are matched against these codewords by tone rank
+ *   (>= 32 of the 63 data symbols' tones among the two strongest): a match returns 0 with ok = 2.
+ *   More than 4, or a symbol outside 0..63, returns -1.
  * sample_rate: Hz (0->12000).  returns 0 = decoded, 1 = no decode, <0 = bad argument. */
 int32_t q65b_decode_cb(const q65b_cb_t *cb,
                        uint32_t period_s, uint32_t submode,
