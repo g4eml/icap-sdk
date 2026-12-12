@@ -323,7 +323,7 @@ impl<'a> Front<'a> {
 }
 
 /// `dst[i] += src[i]` (element-wise: NEON and scalar give the same bits).
-#[cfg(target_arch = "arm")]
+#[cfg(all(target_arch = "arm", target_feature = "neon"))]
 #[target_feature(enable = "neon")]
 unsafe fn add_rows_neon(dst: &mut [f32], src: &[f32]) {
     use core::arch::arm::*;
@@ -342,11 +342,11 @@ unsafe fn add_rows_neon(dst: &mut [f32], src: &[f32]) {
 #[cfg_attr(feature = "radio", optimize(speed))]
 #[inline]
 fn add_rows(dst: &mut [f32], src: &[f32]) {
-    #[cfg(target_arch = "arm")]
+    #[cfg(all(target_arch = "arm", target_feature = "neon"))]
     unsafe {
         add_rows_neon(dst, src);
     }
-    #[cfg(not(target_arch = "arm"))]
+    #[cfg(not(all(target_arch = "arm", target_feature = "neon")))]
     for (d, &s) in dst.iter_mut().zip(src.iter()) {
         *d += s;
     }

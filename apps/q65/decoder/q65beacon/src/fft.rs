@@ -125,7 +125,7 @@ impl Lane for f32 {
         self * o
     }
 }
-#[cfg(target_arch = "arm")]
+#[cfg(all(target_arch = "arm", target_feature = "neon"))]
 mod neon {
     use super::Lane;
     use core::arch::arm::*;
@@ -454,9 +454,9 @@ impl<'a> RealFft<'a> {
                 *wi.add(2 * j) = *x.add(2 * i) as i32;
                 *wi.add(2 * j + 1) = *x.add(2 * i + 1) as i32;
             }
-            #[cfg(target_arch = "arm")]
+            #[cfg(all(target_arch = "arm", target_feature = "neon"))]
             neon::int_to_f32(w, 2 * m);
-            #[cfg(not(target_arch = "arm"))]
+            #[cfg(not(all(target_arch = "arm", target_feature = "neon")))]
             for i in 0..2 * m {
                 *w.add(i) = *(wi.add(i)) as f32 * SC;
             }
@@ -466,13 +466,13 @@ impl<'a> RealFft<'a> {
                 let nblk = m / (p * mi);
                 let t = self.tw.as_ptr().add(self.off[i] as usize);
                 if p == 4 && mi == 1 {
-                    #[cfg(target_arch = "arm")]
+                    #[cfg(all(target_arch = "arm", target_feature = "neon"))]
                     neon::bfly4_m1(w, nblk);
-                    #[cfg(not(target_arch = "arm"))]
+                    #[cfg(not(all(target_arch = "arm", target_feature = "neon")))]
                     bfly4_m1(w, nblk);
                     continue;
                 }
-                #[cfg(target_arch = "arm")]
+                #[cfg(all(target_arch = "arm", target_feature = "neon"))]
                 if mi % 4 == 0 {
                     stage::<neon::V4>(w, t, p, mi, nblk, self.epi3, self.ya, self.yb);
                     continue;

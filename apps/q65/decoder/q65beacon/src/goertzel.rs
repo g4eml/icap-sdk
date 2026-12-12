@@ -47,7 +47,7 @@ pub struct GoertzelBank {
 
 /// NEON resonator step for 4 bins at a time (Cortex-A9, f32).
 /// `s = x + coeff*s1 - s2; s2 = s1; s1 = s`, per bin.
-#[cfg(all(feature = "radio", target_arch = "arm"))]
+#[cfg(all(feature = "radio", target_arch = "arm", target_feature = "neon"))]
 #[target_feature(enable = "neon")]
 unsafe fn push_neon(coeff: &[f32], s1: &mut [f32], s2: &mut [f32], x: f32) {
     use core::arch::arm::*;
@@ -114,11 +114,11 @@ impl GoertzelBank {
         // (windows * nsps * bins). On the Cortex-A9, NEON (f32-only) does
         // the resonator recurrence 4 bins at a time; fat-LTO at opt-z does
         // not autovectorize, so the ARM path uses explicit NEON intrinsics.
-        #[cfg(all(feature = "radio", target_arch = "arm"))]
+        #[cfg(all(feature = "radio", target_arch = "arm", target_feature = "neon"))]
         unsafe {
             push_neon(&self.coeff, &mut self.s1, &mut self.s2, x);
         }
-        #[cfg(not(all(feature = "radio", target_arch = "arm")))]
+        #[cfg(not(all(feature = "radio", target_arch = "arm", target_feature = "neon")))]
         for ((c, s1), s2) in self.coeff.iter().zip(self.s1.iter_mut()).zip(self.s2.iter_mut()) {
             let s = x + *c * *s1 - *s2;
             *s2 = *s1;
