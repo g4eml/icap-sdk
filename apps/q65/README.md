@@ -24,17 +24,29 @@ window says so when one is selected. Everything else decodes: 15A-C, 30A-D, 60A-
 | `sub` | submode `A`..`E` for decoding, instead of the radio's SUBMODE setting | the radio's |
 | `flo`, `fhi` | tone-0 search range, Hz (span at most 1200 Hz) | 600, 1800 |
 | `cap` | capture length, s (15 s: 14; 30 s: 26..29; 60 s: 52..57) | 14 / 28 / 55 |
-| `expect` | a message to look for when the blind decode fails, e.g. `expect=CQ GB3MHZ JO02` (see below) | none |
+| `expect` | a message to look for when the blind decode fails, e.g. `expect=CQ GB3MHZ JO02`; up to three lines (see below) | none |
 
 An older file that starts with a number is still read as `fmin fmax [capture_s]`.
 
 **Template matching (known messages).** A strong signal can still fail the blind decode when the
 path distorts it: a microwave beacon that drifts several Hz during the frame and arrives a second
 time, Doppler-shifted, by aircraft scatter, puts strong energy on the wrong tones. When no sync
-candidate decodes blind, the decoder checks the candidates against up to two known messages:
+candidate decodes blind, the decoder checks the candidates against up to four known messages:
 
-- `expect=` from `Q65.CFG`, and
-- the last blind decode, kept in `Q65LAST.TXT` (so it survives a restart).
+- up to three `expect=` lines from `Q65.CFG` (e.g. the beacons you listen for), and
+- the last blind decode, kept in `Q65LAST.TXT` (so it survives a restart), unless it is one of them.
+
+```
+period=30
+expect=CQ GB3MHZ JO02
+expect=CQ GB3SCX IO90
+expect=CQ GB3VHF JO01
+```
+
+All of them are checked in the same pass, so more messages cost almost no time. They must be standard
+messages (`CQ <call> <grid4>` and the like) sent in the mode being decoded (period and submode), with
+tone 0 inside `flo`..`fhi`. A line that is not a message the encoder can make is shown as `(bad)` in
+the `Q65B TPL` line at start and is not used, but still takes one of the three places.
 
 For each of the 63 data symbols it asks whether the known message's tone is one of the two
 strongest of the 65, searching ±2 bins in frequency and up to ±20 Hz of linear drift over the frame.
@@ -42,7 +54,8 @@ At least 32 of 63 is a match. Measured on GB3MHZ (Q65-30B, IC-9700): the real me
 and a second path matched 57-59 while the blind decode failed; messages that differ in one character
 matched at most 22, and captures with no Q65 in them at most 9. A match is shown with `(T)` after the
 message, logged as `Q65B RESULT template=1 match=<n>`, and not spotted; every check logs its best
-score as `Q65B TEMPLATE ... match=<n> drift_hz=<Hz>`.
+score per sync candidate as `Q65B TEMPLATE ... tpl=<i> match=<n> drift_hz=<Hz>` (`tpl`: 0.. in the order of
+the `expect=` lines, then the last decode).
 
 A template match only says that the expected message is there: it cannot read a different one. It
 helps distorted signals, not weak ones - in plain noise below the blind decoder's limit the tone

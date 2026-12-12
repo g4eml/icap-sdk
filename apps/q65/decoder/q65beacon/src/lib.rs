@@ -1117,7 +1117,7 @@ pub const RANK_MAX_TPL: usize = 4;
 /// (+-[`RANK_DB`] bins) and in linear drift over the frame (up to +-[`RANK_DRIFT_HZ`]), on the data symbols only:
 /// for each, is the codeword's tone among the two strongest of the 65?  One forward PCM pass (63
 /// FFTs) per candidate checks all codewords.  The best match of each candidate and codeword is
-/// logged (`Q65B TEMPLATE`); the first with >= [`RANK_MIN`] is the decode.
+/// logged (`Q65B TEMPLATE`, `tpl` = its index); the first candidate whose best reaches [`RANK_MIN`] is the decode.
 #[allow(clippy::too_many_arguments)]
 fn rank_stage<S: SampleSource, L: DebugLog>(
     src: &S,
@@ -1183,31 +1183,32 @@ fn rank_stage<S: SampleSource, L: DebugLog>(
                 }
             }
         }
+        // the best codeword and (frequency, drift) of this candidate: one log line per candidate
+        let (mut best, mut bt, mut bh) = (0u8, 0usize, 0usize);
         for t in 0..nt {
-            let (mut best, mut bh) = (0u8, 0usize);
             for h in 0..nh {
                 if cnt[t][h] > best {
                     best = cnt[t][h];
+                    bt = t;
                     bh = h;
                 }
             }
-            let db = (bh % nbh) as i32 - RANK_DB;
-            let dr = (bh / nbh) as i32 - dr_max;
-            let bin = (c.base_bin as i32 + db) as usize;
-            {
-                let mut msg = String::new();
-                fmt_line(&mut msg, "Q65B TEMPLATE", &[
-                    ("bin", Num::U(bin as u64)),
-                    ("tpl", Num::U(t as u64)),
-                    ("match", Num::U(best as u64)),
-                    ("drift_hz", Num::F(dr as f32 * g.df)),
-                ]);
-                log.line(&msg);
-            }
-            if (best as u32) < RANK_MIN {
-                continue;
-            }
-            let cw = &tpl[t];
+        }
+        let db = (bh % nbh) as i32 - RANK_DB;
+        let dr = (bh / nbh) as i32 - dr_max;
+        let bin = (c.base_bin as i32 + db) as usize;
+        {
+            let mut msg = String::new();
+            fmt_line(&mut msg, "Q65B TEMPLATE", &[
+                ("bin", Num::U(bin as u64)),
+                ("tpl", Num::U(bt as u64)),
+                ("match", Num::U(best as u64)),
+                ("drift_hz", Num::F(dr as f32 * g.df)),
+            ]);
+            log.line(&msg);
+        }
+        if (best as u32) >= RANK_MIN {
+            let cw = &tpl[bt];
             let mut info = [0i32; 13];
             info.copy_from_slice(&cw[..13]);
             let Some(text) = Q65Message.unpack(&unpack_symbols_to_bits77(&info), ctx) else { continue };

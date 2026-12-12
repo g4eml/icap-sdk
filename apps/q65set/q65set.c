@@ -16,7 +16,7 @@
 
 #define F_CFG "Q65.CFG"
 #define F_BAK "Q65CFG.BAK"
-#define CAP   2048u                     /* largest Q65.CFG handled (Q65.APP itself reads its first 199 bytes) */
+#define CAP   2048u                     /* largest Q65.CFG handled (Q65.APP itself reads its first 399 bytes) */
 
 static char g_in[CAP + 1], g_out[CAP + 64], g_chk[CAP + 64];
 

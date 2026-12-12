@@ -26,8 +26,8 @@
  * a file starting with a number is the old "fmin fmax [capture_s]".
  * Receive only: no beacon, no QSO transmissions (removed 2026-12; the window space went to template matching).
  * Templates: when the blind decode fails, the decoder matches the sync candidates against up to two known
- * messages by tone rank (q65b_decode_cb candidates): Q65.CFG "expect=CQ GB3MHZ JO02" and the last blind decode
- * (kept in Q65LAST.TXT across restarts).  A template decode is marked "(T)" and is not spotted.
+ * messages by tone rank (q65b_decode_cb candidates): up to three Q65.CFG "expect=CQ GB3MHZ JO02" lines and the
+ * last blind decode (kept in Q65LAST.TXT across restarts).  A template decode is marked "(T)" and is not spotted.
  *
  * Memory: segment 1 (.text/.data/.bss) in the 80 KiB app window, segment 2 (.rodata) at the base of
  * the 240 KiB app data region; the rest of the region is one PCM read chunk + the decoder heap (the decoder
@@ -179,7 +179,9 @@ __attribute__((noinline, optimize("Os"), target("thumb"))) static int mc_sub(voi
 
 /* ---- templates: Q65.CFG expect=<message> and the last blind decode (Q65LAST.TXT) ------------------------ */
 #define MSG_CAP 32
-static char g_expect[MSG_CAP], g_last[MSG_CAP];
+#define N_EXPECT 3                                      /* expect= lines used; + the last decode = the decoder's 4 */
+static char g_expect[N_EXPECT][MSG_CAP], g_last[MSG_CAP];
+static int  g_nexp;
 /* the rest of the line after "key=", upper case, blanks squeezed and trimmed */
 static void b_kline(const char *s, char *out, int cap)
 {
@@ -228,13 +230,13 @@ static char *mode_name(char *p) { p = fmt_s(p, "Q65-"); p = fmt_u(p, g_period); 
 
 /* ---- Q65.CFG ----------------------------------------------------------------------------------------------
  * key=value, one per line: period=15|30|60  sub=A..E  flo=<Hz> fhi=<Hz> (tone-0 search range)  cap=<s>
- * (capture length)  expect=<message> (a template, e.g. "CQ GB3MHZ JO02").  Older files that start with a number
+ * (capture length)  expect=<message> (a template, e.g. "CQ GB3MHZ JO02"; up to three lines).  Older files that start with a number
  * are read as before: "fmin fmax [capture_s]". */
 static float g_fmin = DEF_FMIN, g_fmax = DEF_FMAX;
 static void read_cfg(void)
 {
     u32 v[3] = { 0, 0, 0 }; int vi = 0;
-    char b[200]; int fd = icap_open(F_CFG, ICAP_O_READ), n = 0;
+    char b[400]; int fd = icap_open(F_CFG, ICAP_O_READ), n = 0;
     if (fd >= 0) { n = icap_read(fd, b, (int)sizeof b - 1); icap_close(fd); }
     if (n < 0) n = 0;
     b[n] = 0;
@@ -255,7 +257,7 @@ static void read_cfg(void)
             else if (b_kmatch(s, "flo") && x >= 0) { v[0] = (u32)x; if (vi < 2) vi = 2; }
             else if (b_kmatch(s, "fhi") && x >= 0) { v[1] = (u32)x; if (vi < 2) vi = 2; }
             else if (b_kmatch(s, "cap") && x >= 0) { v[2] = (u32)x; vi = 3; }
-            else if (b_kmatch(s, "expect")) b_kline(s, g_expect, MSG_CAP);
+            else if (b_kmatch(s, "expect") && g_nexp < N_EXPECT) { b_kline(s, g_expect[g_nexp], MSG_CAP); if (g_expect[g_nexp][0]) g_nexp++; }
         }
     }
     /* the span is capped at the default 1200 Hz: the decoder heap is sized for it */
@@ -636,9 +638,10 @@ static void decode_one(void)
     cb.spec_nrows = cb_spec_nrows; cb.spec_ncols = cb_spec_ncols;
     cb.log_line = cb_log; cb.should_abort = cb_should_abort;
     q65b_result_t r; r.ok = 0; r.text[0] = 0;
-    static int32_t tpl[2 * 63]; u32 ntpl = 0;          /* expect= first, then the last blind decode if different */
-    if (!msg_codeword(g_expect, tpl)) ntpl++;
-    if (!z_streq(g_last, g_expect) && !msg_codeword(g_last, tpl + 63 * ntpl)) ntpl++;
+    static int32_t tpl[(N_EXPECT + 1) * 63]; u32 ntpl = 0;   /* the expect= lines, then the last blind decode if new */
+    { int dup = 0;
+      for (int i = 0; i < g_nexp; i++) { if (!msg_codeword(g_expect[i], tpl + 63 * ntpl)) ntpl++; if (z_streq(g_last, g_expect[i])) dup = 1; }
+      if (!dup && !msg_codeword(g_last, tpl + 63 * ntpl)) ntpl++; }
     u32 td = icap_ticks(); g_dec_t0 = td;
     /* Flush denormals to zero for the decode (FPSCR.FZ), as NEON always does.  With FZ off a strong signal that does
      * not decode (wrong submode, or none in the period) fills the scalar FP of the decoder with denormals; on the
@@ -726,7 +729,12 @@ int app_main(const struct icap_svc *svc)
     logkv("Q65B AUDIO", "rate", rate, "clock", g_have_clock, "abi", (s32)svc->abi_version);
     { char *p = fmt_s(g_line, "Q65B MODE "); fmt_s(p, mode); dbg(g_line); }
     if (rate != (int)FS) dbg("Q65B WARN audio rate not 8000");
-    { char *p = fmt_s(g_line, "Q65B TPL expect="); p = fmt_s(p, g_expect); p = fmt_s(p, " last="); fmt_s(p, g_last); dbg(g_line); }
+    { char *p = fmt_s(g_line, "Q65B TPL");
+      for (int i = 0; i < g_nexp; i++) {
+          int32_t cw[63]; p = fmt_s(p, " expect="); p = fmt_s(p, g_expect[i]);
+          if (msg_codeword(g_expect[i], cw)) p = fmt_s(p, "(bad)");   /* not a message q65_encode can make: unused */
+      }
+      p = fmt_s(p, " last="); fmt_s(p, g_last); dbg(g_line); }
 
     icap_clear(); show_title();
     if (!g_have_clock) icap_set_line(4, "no radio clock: free-running");
